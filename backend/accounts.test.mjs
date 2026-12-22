@@ -8,7 +8,7 @@ const kv = {
   delete: async k => { store.delete(k); },
   list: async () => ({ keys: [], list_complete: true })
 };
-const env = { SITE_KV: kv };
+const env = { SITE_KV: kv, ADMIN_TOKEN: 'test-admin' };
 const call = (path, init, e = env) => workerFetch(new Request('https://api.test' + path, init), e, {});
 
 // Not configured: nothing is faked.
@@ -79,6 +79,9 @@ const slotX = slotIdOf(Date.now() + 3 * 86400000);
 const campX = (id, cpm) => ({ id, sponsor: 'Sponsor ' + id, tagline: 't', clickUrl: 'https://ads.example/' + id, cpm });
 const bid = (id, cpm, tk) => call('/slots/bid', { method: 'POST', headers: { 'content-type': 'application/json', ...(tk ? { authorization: 'Bearer ' + tk } : {}) }, body: JSON.stringify({ campaign: campX(id, cpm), slots: [slotX], bidder: 'x@example.com' }) });
 assert.equal((await call('/me/bids')).status, 401);
+// A bid only wins once its blocks are prepaid — fund the contact first.
+const fund = (who, cents) => call('/admin/slots/fund', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + env.ADMIN_TOKEN }, body: JSON.stringify({ bidder: who, cents }) });
+assert.equal((await fund('x@example.com', 500)).status, 200, 'bidder funded before bidding');
 assert.equal((await bid('anon1', 5)).status, 200);
 assert.equal((await bid('mine1', 7, token2)).status, 200);
 const bids = await (await call('/me/bids', { headers: { authorization: 'Bearer ' + token2 } })).json();
