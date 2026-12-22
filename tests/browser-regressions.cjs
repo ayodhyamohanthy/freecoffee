@@ -169,7 +169,18 @@ async function main() {
       clearTimeout(timer);
     }
     await new Promise(resolve => server.close(resolve));
-    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // Chrome can still be flushing files into the temp profile for a moment after
+    // the kill, which surfaced as a random ENOTEMPTY teardown failure. Retry with
+    // backoff, and if it still will not go, say so instead of failing the suite:
+    // a leftover temp profile is not a product regression.
+    for (let attempt = 0; attempt < 12; attempt++) {
+      try { fs.rmSync(profile, { recursive: true, force: true }); break; }
+      catch (e) {
+        if (e.code !== 'ENOTEMPTY' && e.code !== 'EBUSY') throw e;
+        if (attempt === 11) { console.log('note: temp Chrome profile left at ' + profile); break; }
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
   }
 }
 main().catch(err => { console.error(err); process.exitCode = 1; });
