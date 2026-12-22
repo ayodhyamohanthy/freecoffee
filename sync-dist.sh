@@ -87,8 +87,11 @@ echo "    $(printf '%s\n' $ASSET_FILES | sed '/^$/d' | wc -l | tr -d ' ') asset 
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/freecoffee-dist.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-if ! gh repo clone "$DIST_REPO" "$WORK/dist" -- --depth 1 >/dev/null 2>&1; then
-  echo "ERROR: cannot clone $DIST_REPO (create it first: gh repo create freecoffee-dist --public)" >&2
+# Plain git rather than `gh repo clone`: gh talks to the GitHub GraphQL API, which
+# rate-limits, and a publish should not fail because a CLI hit its quota. git over
+# HTTPS uses the same credentials and does not.
+if ! git clone --depth 1 "https://github.com/$DIST_REPO.git" "$WORK/dist" >/dev/null 2>&1; then
+  echo "ERROR: cannot clone $DIST_REPO (check access, or create it first: gh repo create freecoffee-dist --public)" >&2
   exit 1
 fi
 
