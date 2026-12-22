@@ -23,7 +23,7 @@ This document governs all AI-driven contributions, refactors, and terminal execu
 > This section was previously left as the generic template default (Next.js / Tailwind / Supabase / Prisma / Zod). **None of that applies to this repository** and must not be reintroduced.
 
 - **Web layer:** hand-written static **HTML + CSS + vanilla JS**. No framework, no bundler, no build step, no CDN, no external fonts, no npm. Eleven pages live at the repo root.
-- **Design authority:** `DESIGN.md` — the Promova midnight-magazine reskin (black `#000000` canvas on every page, white/Smoke `#f5f5f5` cards at 30px radius, one highlighter `#fff050` CTA per page). **If the code drifts from that file, fix the code, not the file.**
+- **Design authority:** `DESIGN.md` — the reference midnight-magazine reskin (black `#000000` canvas on every page, white/Smoke `#f5f5f5` cards at 30px radius, one highlighter `#fff050` CTA per page). **If the code drifts from that file, fix the code, not the file.**
 - **Backend:** a single **Cloudflare Worker** — `backend/src/worker.js` (ES module, `export default { fetch: handleFetch }`, routed by `pickRoute()`) plus `backend/src/pilots.js` and `backend/src/ledger.js`. Feed/config use **Cloudflare KV** (`SITE_KV`); money uses one SQLite-backed Durable Object (`LEDGER`, `LedgerAuthority`, `earnings-v1`). The deployment entry is `backend/src/entry.js`, which omits test-only exports. Plain JavaScript: no TypeScript, no framework, no ORM.
 - **Mac app:** `app/` — a single-file **Swift / AppKit** menu-bar app (`FreeCoffeeMenuBar.swift`), built by `app/build.sh` via `swiftc`. There is **no Xcode project**.
 - **Runtime:** Node 22 and `python3` are needed by the **test harness only**. The site itself requires neither at runtime.

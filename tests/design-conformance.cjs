@@ -10,7 +10,7 @@
 // further than it goes:
 //
 //   1. "Last declaration wins" does NOT model specificity. It is sound for the
-//      invariants below because the Promova reskin block is appended last and
+//      invariants below because the reference reskin block is appended last and
 //      re-declares the same selectors — but it would be wrong in general.
 //      (The `.fc-footer .fc-wordmark` invariant exists precisely because that
 //      assumption FAILED there: the legacy rule is `0,2,0` and the reskin rule
@@ -84,11 +84,11 @@ for (const p of pages) {
 const css = read('assets/css/styles.css');
 {
   const base = css.indexOf('Public editorial shell');
-  const reskin = css.indexOf('PROMOVA RESKIN');
+  const reskin = css.indexOf('REFERENCE RESKIN');
   if (base < 0) fail('styles.css: the "Public editorial shell" base-layout block is missing');
-  if (reskin < 0) fail('styles.css: the "PROMOVA RESKIN" override block is missing');
+  if (reskin < 0) fail('styles.css: the "REFERENCE RESKIN" override block is missing');
   if (base >= 0 && reskin >= 0 && reskin < base) {
-    fail('styles.css: the PROMOVA RESKIN block precedes the base layout — its overrides will not win');
+    fail('styles.css: the REFERENCE RESKIN block precedes the base layout — its overrides will not win');
   }
 }
 

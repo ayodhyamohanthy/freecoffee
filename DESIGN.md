@@ -4,20 +4,20 @@
 > `#edf3f0` and teal `#e4f1f0` bands, dark ink bands, one gold action
 > `#f6c944` (8px radius, 1px `#d9a92b` border), Archivo Variable headlines
 > (weight 735, tracking -0.045em), 1194px container, 110px section rhythm,
-> cards `#fffefa` with 1px ink border and 16px radius. The black Promova
+> cards `#fffefa` with 1px ink border and 16px radius. The black reference
 > rules below are history. The app pages (dashboard, payouts, profile,
 > referrals, flywheel, campaigns, model) use the same look (founder, Oct 16). Never use the reference's
 > name or the words "menu bar" in public copy.
 
-# FreeCoffee DESIGN.md — Promova midnight-magazine reskin
+# FreeCoffee DESIGN.md — reference midnight-magazine reskin
 
-Source lock: **Promova** (Refero style `dae5e893…`, primary) + **Hellotime**
+Source lock: the reference style (Refero style `dae5e893…`, primary) + the second reference
 (`dbc5ecba…`, secondary, app-shell/state discipline only). No other authority.
 If implementation drifts from this file, fix the code, not the file.
 
 ## Reference lock
 
-Primary (Promova) — preserve:
+Primary (reference) — preserve:
 - Canvas `#000000` on EVERY page and section. No alternating section backgrounds.
 - White / Smoke (`#f5f5f5`) cards with **30px radius** as the ONLY surface
   separation. Flat, no shadows, 1px Fog (`#dddddd`) hairlines at most.
@@ -27,7 +27,7 @@ Primary (Promova) — preserve:
   tweaks. Body/interface 14–20px in the text face (200 light / 500 body / 700 labels).
 - 1200px max width, 80px section rhythm, 30px card padding.
 
-Borrow only (Hellotime):
+Borrow only (the secondary reference):
 - State via weight/fill/border changes, never new hues.
 - Compact UI rows may use tighter leading than marketing copy.
 - One dark filled card allowed for the final conversion block.
