@@ -37,6 +37,16 @@ import {
   parseSlotId,
   normalizeBid,
   slotWinner,
+  fundedWinner,
+  bidderKey,
+  isContactEmail,
+  reserveCentsForCpm,
+  normalizeFunding,
+  heldCents,
+  availableCents,
+  isFundedForSlot,
+  SLOT_MIN_FUNDED_CENTS,
+  SLOT_BLOCK_IMPRESSIONS,
   sortBids,
   placeBid,
   bidToCampaign,
@@ -823,12 +833,21 @@ function pass(name) { n++; console.log('PASS ' + name); }
     put: async (k, v) => { store[k] = String(v); },
     list: async () => ({ keys: [], list_complete: true, cursor: '' })
   };
-  const env = { SITE_KV: kv };
+  const env = { SITE_KV: kv, ADMIN_TOKEN: 'test-token' };
   const post = (path, body) => workerFetch(new Request('https://x.test' + path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   }), env, {});
+  /* A bid can only win once its blocks are prepaid — fund every bidder first. */
+  const fund = (bidder, cents) => workerFetch(new Request('https://x.test/admin/slots/fund', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-token' },
+    body: JSON.stringify({ bidder, cents })
+  }), env, {});
+  for (const who of ['a@example.com', 'b@example.com', 'c@example.com', 'd@example.com', 'e@example.com', 'o@example.com', 'z@x.com']) {
+    assert.equal((await fund(who, 500)).status, 200, 'bidder funded: ' + who);
+  }
   const camp = (id, cpm) => ({
     id, sponsor: 'Sponsor ' + id, tagline: 't',
     clickUrl: 'https://ads.example/' + id, cpm
@@ -924,6 +943,16 @@ function pass(name) { n++; console.log('PASS ' + name); }
   store['feed:current'] = JSON.stringify([
     { id: 'open1', sponsor: 'Open Co', tagline: 'o', clickUrl: 'https://ads.example/o', cpm: 20 }
   ]);
+
+  /* Unfunded bids in KV must NOT serve: the winner is the highest bid that has
+     money held for the block, not merely the highest number. */
+  const unfundedFeed = await (await workerFetch(new Request('https://x.test/feed.json'), env, {})).json();
+  assert.equal(unfundedFeed.campaigns[0].id, 'open1', 'an unfunded top bid is not served');
+  assert.equal(unfundedFeed.slot.winner, null, 'no funded winner yet');
+  assert.equal(unfundedFeed.slot.topCpm, 8, 'the unfunded top bid is still reported honestly');
+  assert.equal(unfundedFeed.slot.topBidUnfunded, true);
+
+  store['bidbal:win1@x.com'] = JSON.stringify({ cents: 500, holds: { [cur]: reserveCentsForCpm(8) }, notes: [], updatedAt: now });
 
   const feed = await (await workerFetch(new Request('https://x.test/feed.json'), env, {})).json();
   assert.equal(feed.campaigns.length, 1, 'winner takes the whole slot');
@@ -1148,7 +1177,7 @@ function pass(name) { n++; console.log('PASS ' + name); }
   assert.equal(priceToWin(1), 2, 'never below the floor');
   const now = Date.UTC(2026, 9, 16, 5, 0, 0);            // block 1 (04-08 UTC)
   const store = { '2026-10-16': { 1: [{ campaignId: 'a', sponsor: 'A', cpm: 6, bidTs: 1 }, { campaignId: 'b', sponsor: 'B', cpm: 4, bidTs: 2 }] } };
-  const snap = marketSnapshot(() => store, now, 3);
+  const snap = await marketSnapshot(() => store, now, 3);
   assert.equal(snap.floorCpm, 2);
   assert.equal(snap.blocks.length, 3);
   assert.equal(snap.blocks[0].id, '2026-10-16#1');
@@ -1157,7 +1186,20 @@ function pass(name) { n++; console.log('PASS ' + name); }
   assert.equal(snap.blocks[1].topCpm, null);
   assert.equal(snap.blocks[1].priceToWin, 2);
   assert.equal(snap.summary.blocksWithBids, 1);
-  const empty = marketSnapshot(() => ({}), now, 2);
+
+  /* An unfunded top bid must NOT set the price: quoting it would tell a
+     prospective advertiser to pay more than they need to win. */
+  const unfundedSnap = await marketSnapshot(() => store, now, 1, async (bid) => bid.campaignId !== 'a');
+  assert.equal(unfundedSnap.blocks[0].topCpm, 6, 'the raw top bid is still reported');
+  assert.equal(unfundedSnap.blocks[0].fundedTopCpm, 4, 'the funded bid is named');
+  assert.equal(unfundedSnap.blocks[0].priceToWin, 4.01, 'price to win beats the highest FUNDED bid');
+  assert.equal(unfundedSnap.blocks[0].topBidUnfunded, true, 'the unfunded top bid is flagged, not hidden');
+  assert.equal(unfundedSnap.summary.blocksWithUnfundedTopBid, 1);
+  const allUnfunded = await marketSnapshot(() => store, now, 1, async () => false);
+  assert.equal(allUnfunded.blocks[0].priceToWin, 2, 'nothing funded → the floor is the price');
+  assert.equal(allUnfunded.blocks[0].topBidUnfunded, true);
+
+  const empty = await marketSnapshot(() => ({}), now, 2);
   assert.equal(empty.summary.liveBidders, false, 'no bids means no claimed demand');
   assert.ok(!('estimatedSupply' in empty), 'no invented supply numbers');
 
@@ -1188,6 +1230,117 @@ function pass(name) { n++; console.log('PASS ' + name); }
   assert.equal(mk.status, 200);
   assert.equal((await mk.json()).blocks.length, 2);
   pass('market snapshot is the real auction state; agent endpoint is read-only and refuses unknown tools');
+}
+
+/* ------------------------------------------------------------------------
+   33. The prepaid lock — an unpaid bid can never win
+       Without this, a bid costs nothing: bid $100 CPM across every block for
+       400 days, win them all, never pay, and the real advertiser stops serving.
+   ------------------------------------------------------------------------ */
+{
+  const store = {};
+  const kv = {
+    get: async (k) => (k in store ? store[k] : null),
+    put: async (k, v) => { store[k] = String(v); },
+    list: async () => ({ keys: [], list_complete: true, cursor: '' })
+  };
+  const env = { SITE_KV: kv, ADMIN_TOKEN: 'test-token' };
+  const call = (path, opts) => workerFetch(new Request('https://x.test' + path, opts), env, {});
+  const post = (path, body, auth) => call(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+    body: JSON.stringify(body)
+  });
+  const fund = (bidder, cents) => post('/admin/slots/fund', { bidder, cents }, 'Bearer test-token');
+  const camp = (id, cpm) => ({ id, sponsor: 'S ' + id, tagline: 't', clickUrl: 'https://ads.example/' + id, cpm });
+
+  // Hold math: the worst-case cost of one 4-hour block on one device.
+  assert.equal(SLOT_BLOCK_IMPRESSIONS, 240);
+  assert.equal(reserveCentsForCpm(2), 48, '$2 CPM → 48c to cover a block');
+  assert.equal(reserveCentsForCpm(100), 2400, '$100 CPM → $24 to cover a block');
+  assert.equal(reserveCentsForCpm(0), 0);
+  assert.equal(reserveCentsForCpm('nope'), 0);
+  assert.equal(bidderKey('  Ads@Example.COM '), 'ads@example.com', 'balance key is normalized');
+  assert.equal(isContactEmail('ads@example.com'), true);
+  assert.equal(isContactEmail('not-an-email'), false);
+  assert.equal(isContactEmail(''), false);
+
+  // A fresh balance is empty and cannot be forced negative.
+  assert.equal(availableCents(normalizeFunding(null)), 0);
+  assert.equal(heldCents(normalizeFunding({ cents: 500, holds: { a: 48, b: 96 } })), 144);
+  assert.equal(availableCents(normalizeFunding({ cents: 500, holds: { a: 48, b: 96 } })), 356);
+  assert.equal(isFundedForSlot({ cents: 500, holds: { s: 48 } }, 's', 2), true);
+  assert.equal(isFundedForSlot({ cents: 500, holds: { s: 47 } }, 's', 2), false, 'hold below the reserve does not count');
+  assert.equal(isFundedForSlot({ cents: 500, holds: {} }, 's', 2), false);
+
+  // $5 is the minimum purchase: a card cannot practically carry less.
+  assert.equal((await fund('ads@example.com', 200)).status, 400, 'below the $5 minimum refused');
+  assert.equal((await fund('ads@example.com', -100)).status, 400, 'refund from an empty balance refused');
+  assert.equal((await fund('not-an-email', 500)).status, 400, 'balance must be keyed to a contact email');
+  assert.equal((await post('/admin/slots/fund', { bidder: 'ads@example.com', cents: 500 })).status, 401, 'funding requires the admin token');
+  assert.equal((await fund('ads@example.com', 500)).status, 200, '$5 credited');
+
+  const slot = slotIdOf(Date.now() + 2 * 86400000);
+  const slot2 = slotIdOf(Date.now() + 2 * 86400000 + 4 * 3600000);
+  const month = slot.slice(0, 7);
+
+  // An unpaid bid is refused with the exact amount needed, and stores nothing.
+  const poor = await post('/slots/bid', { campaign: camp('pay1', 100), slots: [slot], bidder: 'nofunds@example.com' });
+  assert.equal(poor.status, 402, 'unfunded bid refused');
+  const poorBody = await poor.json();
+  assert.equal(poorBody.neededCents, 2400, 'told exactly what the block costs at that CPM');
+  assert.equal(poorBody.availableCents, 0);
+  assert.equal(poorBody.minFundedCents, 500);
+  const emptyFeed = await (await call('/feed.json')).json();
+  assert.equal(emptyFeed.campaigns.length, 0, 'a refused bid never reaches the auction');
+
+  // A funded bid is accepted, holds the money, and wins the block.
+  const okBid = await post('/slots/bid', { campaign: camp('pay1', 2), slots: [slot], bidder: 'ads@example.com' });
+  assert.equal(okBid.status, 200, 'funded bid accepted');
+  const held = JSON.parse(store['bidbal:ads@example.com']);
+  assert.equal(held.holds[slot], 48, 'one block held at the worst-case cost');
+  assert.equal(held.cents, 500);
+
+  // Bidding more blocks than the balance covers is refused in one step.
+  const tooMany = await post('/slots/bid', { campaign: camp('pay2', 2), slots: [slot, slot2], bidder: 'ads@example.com' });
+  assert.equal(tooMany.status, 200, 'second block still fits inside $5');
+  const twoHolds = JSON.parse(store['bidbal:ads@example.com']);
+  assert.equal(heldCents(twoHolds), 96, 'two blocks held');
+
+  const over = await post('/slots/bid', { campaign: camp('pay3', 100), slots: [slot2], bidder: 'ads@example.com' });
+  assert.equal(over.status, 402, '$24 block cannot be covered by the $4.04 left');
+
+  // A future block does not serve yet — only the block in progress does.
+  const futureFeed = await (await call('/feed.json')).json();
+  assert.equal(futureFeed.slot.winner, null, 'a bid on a future block does not serve today');
+
+  // Prove the serving path: the same campaign on the CURRENT block serves only
+  // because its money is held for that block.
+  const cur = slotIdOf(Date.now());
+  const cp = parseSlotId(cur);
+  store['slots:' + cp.month] = JSON.stringify({ [cp.date]: { [cp.block]: [{
+    campaignId: 'pay1', sponsor: 'S pay1', tagline: 't', clickUrl: 'https://ads.example/pay1',
+    cpm: 2, logoText: 'SP', accent: '#C98F4E', allowClicks: true,
+    bidder: 'ads@example.com', bidderKey: 'ads@example.com', reserveCents: 48, bidTs: 1
+  }] } });
+  const liveRec = JSON.parse(store['bidbal:ads@example.com']);
+  liveRec.holds[cur] = 48;
+  store['bidbal:ads@example.com'] = JSON.stringify(liveRec);
+  const served = await (await call('/feed.json')).json();
+  assert.equal(served.slot.winner.cpm, 2, 'the funded bid serves its block');
+
+  // Refunding releases the holds and the block stops being served: the money
+  // is the only thing that made it eligible.
+  const refund = await (await fund('ads@example.com', -500)).json();
+  assert.equal(refund.cents, 0);
+  assert.equal(refund.heldCents, 0, 'holds released with the refund');
+  assert.equal(refund.released.length, 3, 'every held block released');
+  const afterRefund = await (await call('/feed.json')).json();
+  assert.equal(afterRefund.slot.winner, null, 'refunded money stops the block serving');
+  const after = JSON.parse(store['bidbal:ads@example.com']);
+  assert.deepEqual(after.holds, {}, 'no hold survives the refund');
+
+  pass('prepaid lock: unpaid bids are refused and can never win; refunds release the block');
 }
 
 await import('./ledger.test.mjs');

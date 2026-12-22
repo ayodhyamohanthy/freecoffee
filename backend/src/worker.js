@@ -88,6 +88,9 @@ var SLOT_MIN_CPM = 2;
 var SLOT_MAX_PER_REQUEST = 200;                // slots per bid request
 var SLOT_BIDS_KEPT = 20;                       // top bids retained per slot
 var SLOT_MAX_AHEAD_DAYS = 400;                 // ~13 months of bookable future
+var SLOT_BLOCK_IMPRESSIONS = 240;              // one device, a full 4-hour block, at most
+var SLOT_MIN_FUNDED_CENTS = 500;               // $5: smallest prepaid balance that may bid
+var SLOT_FUNDED_LOOKUPS = 5;                   // funded-winner search depth per feed read
 var SLOT_RATE_PER_DAY = 120;                   // bid requests/day/IP
 var BIDDER_MAX = 120;                          // bidder contact string cap
 var SLOT_ID_RE = /^(\d{4})-(\d{2})-(\d{2})#(\d{1,2})$/;
@@ -441,6 +444,8 @@ function pickRoute(method, pathname) {
   if (method === 'POST' && pathname === '/mcp') return { handled: true, route: 'mcp' };
   if (method === 'GET' && pathname === '/mcp') return { handled: true, route: 'mcpGet' };
   if (method === 'POST' && pathname === '/slots/bid') return { handled: true, route: 'slotBid' };
+  if (method === 'POST' && pathname === '/admin/slots/fund') return { handled: true, route: 'slotFund' };
+  if (method === 'GET' && pathname === '/admin/slots/funding') return { handled: true, route: 'slotFunding' };
   if (method === 'GET' && /^\/referrals\/[^/]+$/.test(pathname)) {
     return { handled: true, route: 'referrals', code: pathname.split('/')[2] || '' };
   }
@@ -1389,8 +1394,152 @@ function normalizeBid(raw, now) {
     campaignId: v.id, sponsor: v.sponsor, tagline: v.tagline,
     clickUrl: v.clickUrl, cpm: round2(cpm), logoText: v.logoText,
     accent: v.accent, allowClicks: v.allowClicks,
-    bidder: capStr(raw.bidder, BIDDER_MAX), bidTs: ts
+    bidder: capStr(raw.bidder, BIDDER_MAX),
+    bidderKey: bidderKey(raw.bidder),
+    reserveCents: reserveCentsForCpm(v.cpm),
+    bidTs: ts
   };
+}
+
+/* --------------------------- bidder funding ----------------------------
+   A bid is only eligible to WIN once its block is covered by a prepaid
+   balance. Without this, a bid costs nothing: anyone could bid $100 CPM
+   across every block for 400 days, win all of them, never pay, and blank the
+   real feed while users read a stranger's line.
+
+   The hold is the worst-case cost of one block for one device:
+   cpm/1000 x SLOT_BLOCK_IMPRESSIONS. A bidder must have that much available
+   balance per slot they bid on, so bidding N blocks always costs N holds of
+   real money. Balance is credited only by an admin (payment reconciliation)
+   and refunded the same way; a bid with no hold can never outrank a funded
+   one, whatever the price turns out to be.
+
+   KV `bidbal:<bidderKey>` = { cents, holds: {slotId: cents}, notes[], updatedAt } */
+
+function bidderKey(raw) {
+  return capStr(raw, BIDDER_MAX).toLowerCase();
+}
+
+function isContactEmail(key) {
+  return /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/.test(String(key || ''));
+}
+
+/* Worst-case cost of one 4-hour block on one device, in cents. */
+function reserveCentsForCpm(cpm) {
+  var c = Number(cpm);
+  if (!isFinite(c) || c <= 0) return 0;
+  return Math.ceil((c / 1000) * SLOT_BLOCK_IMPRESSIONS * 100);
+}
+
+function emptyFunding() {
+  return { cents: 0, holds: {}, notes: [], rev: 0, updatedAt: 0 };
+}
+
+function normalizeFunding(raw) {
+  var out = emptyFunding();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  var c = Number(raw.cents);
+  out.cents = isFinite(c) && c > 0 ? Math.round(c) : 0;
+  if (raw.holds && typeof raw.holds === 'object' && !Array.isArray(raw.holds)) {
+    for (var k in raw.holds) {
+      var v = Number(raw.holds[k]);
+      if (typeof k === 'string' && isFinite(v) && v > 0) out.holds[k] = Math.round(v);
+    }
+  }
+  if (Array.isArray(raw.notes)) out.notes = raw.notes.slice(-20);
+  var rv = Number(raw.rev);
+  out.rev = isFinite(rv) && rv > 0 ? Math.round(rv) : 0;
+  var u = Number(raw.updatedAt);
+  out.updatedAt = isFinite(u) ? u : 0;
+  return out;
+}
+
+function heldCents(rec) {
+  var total = 0;
+  for (var k in (rec && rec.holds) || {}) total += Number(rec.holds[k]) || 0;
+  return total;
+}
+
+function availableCents(rec) {
+  return Math.max(0, (Number(rec && rec.cents) || 0) - heldCents(rec));
+}
+
+/* Is this bidder's balance held for THIS slot at a level that covers the bid? */
+function isFundedForSlot(rec, slotId, cpm) {
+  if (!rec || !rec.holds) return false;
+  var held = Number(rec.holds[slotId]);
+  return isFinite(held) && held >= reserveCentsForCpm(cpm) && held > 0;
+}
+
+/* Highest CPM among bids the caller confirms are funded for this slot. */
+function fundedWinner(bids, isFunded) {
+  if (!Array.isArray(bids) || !bids.length) return null;
+  var sorted = sortBids(bids);
+  for (var i = 0; i < sorted.length; i++) {
+    var b = sorted[i];
+    if (!b || !b.bidderKey) continue;
+    if (isFunded(b)) return b;
+  }
+  return null;
+}
+
+/* A hold proves funds for a block. It stays live for the whole block (so the
+   funded winner keeps serving) and is dropped once the block has ENDED, rather
+   than being left to block a refund forever. */
+function pruneHolds(rec, now) {
+  var t = (typeof now === 'number' && isFinite(now)) ? now : Date.now();
+  for (var id in (rec && rec.holds) || {}) {
+    var p = parseSlotId(id);
+    if (!p || p.endsAt <= t) delete rec.holds[id];
+  }
+  return rec;
+}
+
+async function readFunding(kv, key) {
+  try {
+    var raw = await kv.get('bidbal:' + key);
+    return raw ? pruneHolds(normalizeFunding(JSON.parse(raw))) : emptyFunding();
+  } catch (e) { return emptyFunding(); }
+}
+
+/* Serialize one bidder's balance updates. KV has no compare-and-set, so this is
+   a token written under a short TTL and confirmed by reading it back, retried a
+   few times. Best effort by construction: two writers can still interleave, and
+   when they do the loser's hold is lost — which means that bid does not serve,
+   never that unpaid inventory ships. */
+function sleepMs(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+async function withBidderLock(kv, key, fn) {
+  var lockKey = 'bidlock:' + key;
+  var token = String(Date.now()) + ':' + Math.random().toString(36).slice(2, 10);
+  for (var attempt = 0; attempt < 6; attempt++) {
+    var held = null;
+    try { held = await kv.get(lockKey); } catch (e) { held = null; }
+    if (!held) {
+      try { await kv.put(lockKey, token, { expirationTtl: 20 }); } catch (e2) { /* try to confirm anyway */ }
+      var check = null;
+      try { check = await kv.get(lockKey); } catch (e3) { check = null; }
+      if (check === token) {
+        try {
+          return await fn();
+        } finally {
+          try { await kv.delete(lockKey); } catch (e4) { /* TTL clears it */ }
+        }
+      }
+    }
+    await sleepMs(40 + attempt * 40);
+  }
+  /* Could not take the lock: proceed anyway rather than fail the bidder. The
+     funding check inside still runs, and a lost hold fails safe. */
+  return await fn();
+}
+
+async function writeFunding(kv, key, rec) {
+  rec.updatedAt = Date.now();
+  await kv.put('bidbal:' + key, JSON.stringify(rec));
+  return rec;
 }
 
 /* Highest CPM wins; a tie goes to the earlier bid. */
@@ -1506,10 +1655,26 @@ async function currentSlot(env, now) {
   if (!p) return null;
   var store = await readMonthStore(env.SITE_KV, p.month);
   var bids = (store[p.date] && store[p.date][p.block]) || [];
-  var w = slotWinner(bids);
+  var sorted = sortBids(bids);
+  var top = sorted.length ? sorted[0] : null;
+  /* Walk the bids highest-first and take the first one whose balance is HELD
+     for this block. Bounded lookups: a block keeps at most SLOT_BIDS_KEPT bids
+     and the top few decide it in practice. An unfunded bid is never served. */
+  var w = null, lookups = 0;
+  for (var i = 0; i < sorted.length && lookups < SLOT_FUNDED_LOOKUPS; i++) {
+    var cand = sorted[i];
+    if (!cand || !cand.bidderKey) continue;
+    var rec = await readFunding(env.SITE_KV, cand.bidderKey);
+    lookups++;
+    if (isFundedForSlot(rec, p.id, cand.cpm)) { w = cand; break; }
+  }
   return {
     id: p.id, startsAt: p.startsAt, endsAt: p.endsAt,
-    topCpm: w ? w.cpm : null, bidCount: bids.length,
+    topCpm: top ? top.cpm : null, bidCount: bids.length,
+    fundedTopCpm: w ? w.cpm : null,
+    /* Honest signal for the market page: the top bid exists but is not paid,
+       so it is not serving. */
+    topBidUnfunded: !!(top && (!w || w.campaignId !== top.campaignId)),
     winner: w ? bidToCampaign(w) : null
   };
 }
@@ -1534,9 +1699,14 @@ function priceToWin(topCpm) {
   if (typeof topCpm !== 'number' || !isFinite(topCpm)) return SLOT_MIN_CPM;
   return Math.max(SLOT_MIN_CPM, round2(topCpm + 0.01));
 }
-function marketSnapshot(readStore, now, limit) {
+/* `isFunded(bid, slotId)` answers whether that bid's money is held for the
+   block. It is required for a truthful price: quoting the raw top bid would
+   tell a prospective advertiser to pay more than they actually need, which is
+   the one thing a first-price auction must never do. */
+async function marketSnapshot(readStore, now, limit, isFunded) {
   var t = (typeof now === 'number' && isFinite(now)) ? now : Date.now();
   var n = Math.max(1, Math.min(48, limit | 0 || MARKET_LOOKAHEAD_BLOCKS));
+  var funded = (typeof isFunded === 'function') ? isFunded : async function () { return true; };
   var blocks = [];
   var startMs = Math.floor(t / (SLOT_BLOCK_HOURS * 3600000)) * SLOT_BLOCK_HOURS * 3600000;
   for (var i = 0; i < n; i++) {
@@ -1545,16 +1715,31 @@ function marketSnapshot(readStore, now, limit) {
     if (!p) continue;
     var store = readStore(p.month) || {};
     var bids = (store[p.date] && store[p.date][p.block]) || [];
-    var w = slotWinner(bids);
+    var sorted = sortBids(bids);
+    var top = sorted.length ? sorted[0] : null;
+    /* The price to win beats the highest bid that is actually FUNDED. */
+    var best = null, lookups = 0;
+    for (var b = 0; b < sorted.length && lookups < SLOT_FUNDED_LOOKUPS; b++) {
+      var cand = sorted[b];
+      if (!cand) continue;
+      lookups++;
+      if (await funded(cand, p.id)) { best = cand; break; }
+    }
     blocks.push({ id: p.id, startsAt: p.startsAt, endsAt: p.endsAt,
       state: i === 0 ? 'active' : 'open', bidCount: bids.length,
-      topCpm: w ? w.cpm : null, priceToWin: priceToWin(w ? w.cpm : null) });
+      topCpm: top ? top.cpm : null,
+      fundedTopCpm: best ? best.cpm : null,
+      topBidUnfunded: !!(top && (!best || best.campaignId !== top.campaignId)),
+      priceToWin: priceToWin(best ? best.cpm : null) });
   }
   var withBids = blocks.filter(function (b) { return b.bidCount > 0; }).length;
+  var unfundedTop = blocks.filter(function (b) { return b.topBidUnfunded; }).length;
   return { ok: true, currency: 'USD', unit: 'CPM', floorCpm: SLOT_MIN_CPM,
-    pricing: 'first-price auction per four-hour UTC block; highest bid wins and pays its own bid',
+    pricing: 'first-price auction per four-hour UTC block; the highest FUNDED bid wins and pays its own bid',
+    priceNote: 'priceToWin is the bid that would beat the highest funded bid, not the highest bid on the board',
     blockHours: SLOT_BLOCK_HOURS, generatedAt: t, blocks: blocks,
     summary: { blocksListed: blocks.length, blocksWithBids: withBids,
+      blocksWithUnfundedTopBid: unfundedTop,
       liveBidders: withBids > 0 } };
 }
 async function handleMarket(env, limit) {
@@ -1564,7 +1749,16 @@ async function handleMarket(env, limit) {
     var p = parseSlotId(slotIdOf(t + i * SLOT_BLOCK_HOURS * 3600000));
     if (p && !(p.month in months)) months[p.month] = await readMonthStore(env.SITE_KV, p.month);
   }
-  return json(marketSnapshot(function (m) { return months[m]; }, t, limit), 200, { 'cache-control': 'public, max-age=30' });
+  /* One funding read per bidder per response, reused across blocks. */
+  var fundCache = {};
+  var funded = async function (bid, slotId) {
+    if (!bid || !bid.bidderKey) return false;
+    if (!(bid.bidderKey in fundCache)) {
+      fundCache[bid.bidderKey] = await readFunding(env.SITE_KV, bid.bidderKey);
+    }
+    return isFundedForSlot(fundCache[bid.bidderKey], slotId, bid.cpm);
+  };
+  return json(await marketSnapshot(function (m) { return months[m]; }, t, limit, funded), 200, { 'cache-control': 'public, max-age=30' });
 }
 
 /* ------------------------- read-only agent endpoint -----------------------
@@ -1647,6 +1841,62 @@ async function handleSlots(env, month) {
   return json(grid, 200, { 'cache-control': 'public, max-age=30' });
 }
 
+/* ----------------------- prepaid balance (admin) -----------------------
+   The only way money enters the auction. Credit on a received payment,
+   negative to refund. Nothing here can go below zero, and a live balance
+   must be at least SLOT_MIN_FUNDED_CENTS: $5 is the smallest amount a card
+   or a transfer can practically carry, so it is the minimum purchase. */
+async function handleSlotFund(req, env) {
+  if (!requireAdmin(env, req)) return json({ ok: false, error: 'unauthorized' }, 401);
+  if (!env || !env.SITE_KV) return json({ ok: false, error: 'KV not configured (SITE_KV binding missing)' }, 503);
+  var body;
+  try { body = await req.json(); } catch (e) { return json({ ok: false, error: 'invalid JSON body' }, 400); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return json({ ok: false, error: 'send {bidder, cents, note?}' }, 400);
+  }
+  var key = bidderKey(body.bidder);
+  if (!isContactEmail(key)) return json({ ok: false, error: 'bidder must be a contact email' }, 400);
+  var cents = Number(body.cents);
+  if (!isFinite(cents) || Math.round(cents) !== cents || cents === 0) {
+    return json({ ok: false, error: 'cents must be a non-zero whole number (negative to refund)' }, 400);
+  }
+  if (Math.abs(cents) > 1000000) return json({ ok: false, error: 'cents out of range' }, 400);
+  var rec = await readFunding(env.SITE_KV, key);
+  var next = (Number(rec.cents) || 0) + cents;
+  if (next < 0) return json({ ok: false, error: 'balance cannot go negative', cents: rec.cents }, 400);
+  if (next > 0 && next < SLOT_MIN_FUNDED_CENTS) {
+    return json({ ok: false, error: 'minimum prepaid balance is $' + (SLOT_MIN_FUNDED_CENTS / 100).toFixed(2), minFundedCents: SLOT_MIN_FUNDED_CENTS }, 400);
+  }
+  /* A refund must not leave holds the balance cannot cover: release the holds
+     for the soonest blocks until the remainder fits. Every released block stops
+     being eligible to win, which is the point of taking the money back. */
+  var released = [];
+  if (heldCents(rec) > next) {
+    var ids = Object.keys(rec.holds).sort(function (a, b) {
+      var pa = parseSlotId(a), pb = parseSlotId(b);
+      return (pa ? pa.startsAt : 0) - (pb ? pb.startsAt : 0);
+    });
+    for (var i = 0; i < ids.length && heldCents(rec) > next; i++) {
+      delete rec.holds[ids[i]];
+      released.push(ids[i]);
+    }
+  }
+  rec.cents = next;
+  rec.notes.push({ cents: cents, note: capStr(body.note, 120), ts: Date.now() });
+  try { await writeFunding(env.SITE_KV, key, rec); }
+  catch (e2) { return json({ ok: false, error: 'balance store unavailable' }, 503); }
+  return json({ ok: true, bidder: key, cents: rec.cents, heldCents: heldCents(rec), availableCents: availableCents(rec), released: released, minFundedCents: SLOT_MIN_FUNDED_CENTS });
+}
+
+async function handleSlotFunding(req, env, url) {
+  if (!requireAdmin(env, req)) return json({ ok: false, error: 'unauthorized' }, 401);
+  if (!env || !env.SITE_KV) return json({ ok: false, error: 'KV not configured (SITE_KV binding missing)' }, 503);
+  var key = bidderKey(url.searchParams.get('bidder') || '');
+  if (!isContactEmail(key)) return json({ ok: false, error: 'bidder must be a contact email' }, 400);
+  var rec = await readFunding(env.SITE_KV, key);
+  return json({ ok: true, bidder: key, cents: rec.cents, heldCents: heldCents(rec), availableCents: availableCents(rec), holds: rec.holds, notes: rec.notes, updatedAt: rec.updatedAt });
+}
+
 async function handleSlotBid(req, env) {
   if (!env || !env.SITE_KV) {
     return json({ ok: false, error: 'KV not configured (SITE_KV binding missing)' }, 503);
@@ -1718,34 +1968,89 @@ async function handleSlotBid(req, env) {
   }, now);
   if (!bid) return json({ ok: false, error: 'bid could not be validated' }, 400);
 
-  var placed = [], winning = 0;
-  var months = Object.keys(byMonth);
-  for (var mIdx = 0; mIdx < months.length; mIdx++) {
-    var month = months[mIdx];
-    var store = await readMonthStore(env.SITE_KV, month);
-    var group = byMonth[month];
-    for (var g = 0; g < group.length; g++) {
-      var s = group[g];
-      if (!store[s.date]) store[s.date] = {};
-      var existing = store[s.date][s.block] || [];
-      var next = placeBid(existing, bid);
-      store[s.date][s.block] = next;
-      var w = slotWinner(next);
-      var isTop = !!(w && w.campaignId === bid.campaignId);
-      if (isTop) winning++;
-      placed.push({
-        slot: s.id, top: isTop,
-        topCpm: w ? w.cpm : null,
-        topSponsor: w ? w.sponsor : null,
-        outbid: !isTop && w ? w.cpm : null
-      });
-    }
-    try {
-      await env.SITE_KV.put('slots:' + month, JSON.stringify(store));
-    } catch (e2) {
-      return json({ ok: false, error: 'ledger unavailable', placed: placed }, 503);
-    }
+  /* Money before the auction: a bid is only eligible to win once its blocks
+     are covered by a prepaid balance. One hold per requested block, sized at
+     the worst case for that CPM, so bidding is never free.
+
+     Check, place and hold all happen inside a per-bidder lock. Without it two
+     requests from the same bidder can both pass the check and one hold is lost
+     on the read-modify-write; the failure is safe (that bid then cannot win)
+     but it silently denies a block the bidder paid for, which reads as a bug.
+     KV has no native compare-and-set, so the lock is a token written under a
+     short TTL and confirmed by reading it back, with bounded retries. */
+  var fundKey = bid.bidderKey;
+  if (!isContactEmail(fundKey)) {
+    return json({ ok: false, error: 'bidder must be a contact email — the prepaid balance is keyed to it' }, 400);
   }
+  var reserve = reserveCentsForCpm(bid.cpm);
+  var needed = reserve * count;
+
+  var outcome = await withBidderLock(env.SITE_KV, fundKey, async function () {
+    var funding = await readFunding(env.SITE_KV, fundKey);   // fresh read inside the lock
+    var avail = availableCents(funding);
+    if (avail < needed) return { kind: 'unfunded', avail: avail };
+
+    var placed = [], winning = 0;
+    var months = Object.keys(byMonth);
+    for (var mIdx = 0; mIdx < months.length; mIdx++) {
+      var month = months[mIdx];
+      var store = await readMonthStore(env.SITE_KV, month);
+      var group = byMonth[month];
+      for (var g = 0; g < group.length; g++) {
+        var s = group[g];
+        if (!store[s.date]) store[s.date] = {};
+        var existing = store[s.date][s.block] || [];
+        var next = placeBid(existing, bid);
+        store[s.date][s.block] = next;
+        var w = slotWinner(next);
+        var isTop = !!(w && w.campaignId === bid.campaignId);
+        if (isTop) winning++;
+        placed.push({
+          slot: s.id, top: isTop,
+          topCpm: w ? w.cpm : null,
+          topSponsor: w ? w.sponsor : null,
+          outbid: !isTop && w ? w.cpm : null
+        });
+      }
+      try {
+        await env.SITE_KV.put('slots:' + month, JSON.stringify(store));
+      } catch (e2) {
+        return { kind: 'kv', placed: placed };
+      }
+    }
+
+    /* Hold the money for every block this bid now sits on. Written AFTER the
+       bids: if this write fails the bids exist but cannot win, which is the
+       safe direction (fail closed). */
+    for (var h = 0; h < placed.length; h++) funding.holds[placed[h].slot] = reserve;
+    funding.rev = (Number(funding.rev) || 0) + 1;
+    try {
+      await writeFunding(env.SITE_KV, fundKey, funding);
+    } catch (e5) {
+      return { kind: 'holdfailed', placed: placed };
+    }
+    return { kind: 'ok', placed: placed, winning: winning, funding: funding };
+  });
+
+  if (outcome.kind === 'unfunded') {
+    return json({
+      ok: false,
+      error: 'a bid can only win once its blocks are prepaid — $' + (needed / 100).toFixed(2) +
+        ' required for ' + count + ' block' + (count === 1 ? '' : 's') + ' at $' + bid.cpm.toFixed(2) +
+        ' CPM, $' + (outcome.avail / 100).toFixed(2) + ' available',
+      neededCents: needed,
+      availableCents: outcome.avail,
+      reserveCents: reserve,
+      minFundedCents: SLOT_MIN_FUNDED_CENTS
+    }, 402);
+  }
+  if (outcome.kind === 'kv') {
+    return json({ ok: false, error: 'ledger unavailable', placed: outcome.placed }, 503);
+  }
+  if (outcome.kind === 'holdfailed') {
+    return json({ ok: false, error: 'bid stored but the prepaid hold could not be applied — it cannot win until the balance is applied', placed: outcome.placed }, 503);
+  }
+  var placed = outcome.placed, winning = outcome.winning;
 
   try {
     await env.SITE_KV.put(rateKey, String(used + 1), { expirationTtl: 86400 });
@@ -1827,6 +2132,10 @@ async function handleFetch(request, env, ctx) {
       case 'pilotEligibility': return await handlePilotEligibility(env);
       case 'adminPilotProof': return await handleAdminPilotProof(request, env);
       case 'adminPilotSettlement': return await handleAdminPilotSettlement(request, env);
+      case 'slotFund':
+        return await handleSlotFund(request, env);
+      case 'slotFunding':
+        return await handleSlotFunding(request, env, url);
       case 'slots':
         return await handleSlots(env, url.searchParams.get('month'));
       case 'slotBid':
@@ -1906,6 +2215,16 @@ export {
   parseSlotId,
   normalizeBid,
   slotWinner,
+  fundedWinner,
+  bidderKey,
+  isContactEmail,
+  reserveCentsForCpm,
+  normalizeFunding,
+  heldCents,
+  availableCents,
+  isFundedForSlot,
+  SLOT_MIN_FUNDED_CENTS,
+  SLOT_BLOCK_IMPRESSIONS,
   sortBids,
   placeBid,
   bidToCampaign,

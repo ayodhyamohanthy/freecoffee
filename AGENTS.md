@@ -87,6 +87,8 @@ Follow the real boundaries below; do not create arbitrary top-level folders:
 2. **Money math is server-side only.** An enrolled client reports `{deviceId, type, campaignId, minutes, platform, region, receiptId}` with its device bearer credential. Tracking additionally needs an administrator-authorized bounded receipt; see `backend/SECURITY-LEDGER.md`. Never compute, trust, or accept a client-supplied amount.
 3. **The two ledgers never mix.** The seeded demo ledger (`localStorage` key `freecoffee:v1`) and the real backend ledger are separate. The REAL EARNINGS panel appears only when a backend URL is configured, but the existing demo is not enrolled and its real tracking now fails closed. A backend URL is not payout readiness.
 
+4. **A bid only wins once its block is prepaid.** A slot bid is free to place, so the auction will not serve a bid whose bidder has no money held for that block. Each bid holds the worst-case cost of one block on one device (`cpm/1000 × 240`), so bidding N blocks always costs N holds; the balance is credited and refunded only through `POST /admin/slots/fund`, needs the admin token, and never goes below zero. The minimum balance is $5. `currentSlot()` serves the highest bid **that is funded**, and reports `topBidUnfunded` when the highest bid is not — that flag is the honest signal, never a reason to serve it. Without this rule one person could bid $100 CPM across every block for 400 days, win them all, never pay, and blank the real feed.
+
 ---
 
 ## 4. Verify before you claim
