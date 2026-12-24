@@ -15,6 +15,7 @@ This document governs all AI-driven contributions, refactors, and terminal execu
 7. **Never choose money-spending options.** Founder rule (Oct 16, 2026): pick free or money-earning options only. Paid plans and paid add-ons are dropped, not proposed as defaults.
 8. **Read the decisions before acting.** Founder instruction (Oct 16, 2026): at the start of every session, every agent and model reads this file, including `DECISIONS.md` and the bootstrap money rule (7), before doing anything. The whole team stays in sync on decisions.
 9. **Recommend better, never override.** If you see a better approach than a recorded decision, recommend it with evidence and ask the founder. He makes the call. Do not override a decision on your own.
+10. **Never publish a file from inside a workflow.** A workflow that decodes an embedded copy of a tracked file and commits it freezes that file at the moment it was pasted and overwrites every later change when it runs. Change the file in a branch; put a rule in a test. See `docs/no-embedded-file-copies.md`.
 
 ---
 
